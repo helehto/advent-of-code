@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <aoc/base.h>
+#include <aoc/inplace_vector.h>
 #include <aoc/macros.h>
 #include <aoc/md5.h>
-#include <aoc/small_vector.h>
 #include <aoc/thread_pool.h>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace aoc_2016_14 {
@@ -24,214 +27,227 @@ struct InterestingHash {
     char x5;
 };
 
-/// Check for consecutive triples in a 32-character hash.
-constexpr char check_x3(std::span<const char, 32> h)
+/// Check for the first consecutive triple and quintuple in a 32-character hash.
+constexpr std::pair<char, char> check_x3_x5(std::span<const char, 32> h)
 {
-    for (size_t j = 2; j < 32; ++j)
-        if (h[j - 2] == h[j] && h[j - 1] == h[j])
-            return h[j];
-    return '\0';
-}
-
-/// Check for consecutive quintuples in a 32-character hash.
-constexpr char check_x5(std::span<const char, 32> h)
-{
-    for (size_t j = 4; j < 32; ++j)
-        if (h[j - 4] == h[j] && h[j - 3] == h[j] && h[j - 2] == h[j] && h[j - 1] == h[j])
-            return h[j];
-    return '\0';
-}
-
-/// Format a 32-bit integer as 8 hex digits.
-static void format_u32_hex(char *out, const uint32_t h)
-{
-    uint64_t v = h;
-
-    // Swap the nibbles. (To see why, note that endianness affects the byte
-    // order, not the order of nibbles within each byte; e.g. for 0x4d we want
-    // to output '4' followed by 'd', i.e. the *second* nibble first.)
-    v = ((v & 0x0f0f0f0f) << 4) | ((v & 0xf0f0f0f0) >> 4);
-
-    // Expand each nibble to a full byte in the range 0x00-0x0f.
-    //
-    // Note: using only bitwise operations and adds here lets GCC autovectorize
-    // this across the loop iterations in to_hex(). It may seem tempting to
-    // fold this into a single pext instruction on x86-64, but that makes the
-    // entire loop scalar, which slows things down.
-    v = ((v & 0xffff0000) << 16) | (v & 0x0000ffff);
-    v = ((v & 0x0000ff00'0000ff00) << 8) | (v & 0x000000ff'000000ff);
-    v = ((v & 0x00f000f0'00f000f0) << 4) | (v & 0x000f000f'000f000f);
-
-    // Add 0x30 (ASCII '0') to each byte.
-    const uint64_t ascii_digits0 = v + 0x30303030'30303030;
-
-    // Nibbles between 0-9 are correct, but a-f need to be fixed up. Identify
-    // these by adding 6, which causes them to carry into the next nibble.
-    const uint64_t carries4 = v + 0x06060606'06060606;
-    const uint64_t carries0 = (carries4 & 0x10101010'10101010) >> 4;
-
-    // Add 0x27 (ASCII 'a' - 10 - 0x30) to the nibbles that need to be
-    // fixed up, i.e. the ones that carried.
-    const uint64_t ascii_hex_digits = ascii_digits0 + carries0 * 0x27;
-
-    memcpy(out, &ascii_hex_digits, sizeof(ascii_hex_digits));
-}
-
-static std::array<std::array<char, 32>, md5::max_lanes> to_hex(md5::Vec4T r)
-{
-    std::array<uint32_t, md5::max_lanes> a, b, c, d;
-    hn::Store(hn::Get4<0>(r), md5::D(), a.data());
-    hn::Store(hn::Get4<1>(r), md5::D(), b.data());
-    hn::Store(hn::Get4<2>(r), md5::D(), c.data());
-    hn::Store(hn::Get4<3>(r), md5::D(), d.data());
-
-    std::array<std::array<char, 32>, md5::max_lanes> result;
-    for (size_t i = 0; i < md5::lanes(); i++) {
-        char *p = result[i].data();
-        format_u32_hex(p, a[i]);
-        format_u32_hex(p + 8, b[i]);
-        format_u32_hex(p + 16, c[i]);
-        format_u32_hex(p + 24, d[i]);
+    char x3 = '\0', x5 = '\0';
+    for (size_t j = 1, run = 1; j < 32; ++j) {
+        run = h[j] == h[j - 1] ? run + 1 : 1;
+        if (run == 3 && !x3)
+            x3 = h[j];
+        else if (run == 5 && !x5)
+            x5 = h[j];
     }
+    return {x3, x5};
+}
 
-    return result;
+static void write_interleaved_hex(md5::VecT r, uint32_t *out)
+{
+    using B = hn::ScalableTag<uint8_t>;
+    constexpr B b;
+
+    const hn::Vec<B> bytes = hn::BitCast(b, r);
+    const hn::Vec<B> indices =
+        hn::Dup128VecFromValues(b, 0, 0, 1, 1, 4, 4, 5, 5, 8, 8, 9, 9, 12, 12, 13, 13);
+    const hn::Vec<B> hex =
+        hn::Dup128VecFromValues(b, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a',
+                                'b', 'c', 'd', 'e', 'f');
+    const hn::Vec<B> nibble_mask = hn::Set(b, 0xf);
+
+    auto write = [&](int offset, uint32_t *dst) {
+        const hn::Vec<B> idx = indices + hn::Set(b, offset);
+        const hn::Vec<B> pairs = hn::TableLookupBytes(bytes, idx);
+        const hn::Vec<B> lo = pairs & nibble_mask;
+        const hn::Vec<B> nibbles = hn::OddEven(lo, hn::ShiftRight<4>(pairs));
+        hn::Store(hn::BitCast(md5::d, hn::TableLookupBytes(hex, nibbles)), md5::d, dst);
+    };
+    write(0, out);
+    write(2, out + md5::max_lanes);
+}
+
+static void write_interleaved_hex4(md5::Vec4T r, uint32_t *out)
+{
+    write_interleaved_hex(hn::Get4<0>(r), out + 0 * md5::max_lanes);
+    write_interleaved_hex(hn::Get4<1>(r), out + 2 * md5::max_lanes);
+    write_interleaved_hex(hn::Get4<2>(r), out + 4 * md5::max_lanes);
+    write_interleaved_hex(hn::Get4<3>(r), out + 6 * md5::max_lanes);
+}
+
+static void write_hex(char (&HWY_RESTRICT out)[md5::max_lanes][32], const md5::Vec4T r)
+{
+    HWY_ALIGN_MAX uint32_t hex[8][md5::max_lanes];
+    write_interleaved_hex4(r, &hex[0][0]);
+
+    static_assert(std::endian::native == std::endian::little);
+    for (size_t i = 0; i < md5::lanes(); i++)
+        for (size_t j = 0; j < 8; j++)
+            memcpy(&out[i][4 * j], &hex[j][i], 4);
+}
+
+template <size_t N>
+static void write_suffixes(md5::SequentialBlocksN<N> &messages,
+                           std::string_view prefix,
+                           uint32_t first)
+{
+    std::array<uint32_t, N * md5::max_lanes> lengths;
+    for (size_t i = 0; i < N; ++i) {
+        for (size_t j = 0; j < md5::lanes(); ++j) {
+            char *p = messages.data[i * md5::max_lanes + j];
+            char *q = md5::to_chars(p + prefix.size(), first + i * md5::lanes() + j);
+            lengths[i * md5::max_lanes + j] = q - p;
+        }
+    }
+    md5::prepare_final_blocks(messages, lengths);
 }
 
 static int solve1(std::string_view prefix)
 {
-    md5::State md5(prefix);
+    auto messages = md5::SequentialBlocksN<1>::splat(prefix);
     std::vector<InterestingHash> ih;
 
     uint32_t n = 0;
-    auto expand1 = [&] {
-        auto hex = to_hex(md5.run(n));
-        for (size_t i = 0; i < md5::lanes(); ++i, ++n)
-            if (auto x3 = check_x3(hex[i]), x5 = check_x5(hex[i]); x3 || x5)
-                ih.emplace_back(n, x3, x5);
-    };
-
-    while (ih.empty())
-        expand1();
-
     size_t keys_found = 0;
     for (size_t i = 0;; i++) {
-        while (ih.size() <= i || ih.back().index <= ih[i].index + 1000)
-            expand1();
+        while (ih.size() <= i || ih.back().index <= ih[i].index + 1000) {
+            write_suffixes(messages, prefix, n);
+            char hex[md5::max_lanes][32];
+            write_hex(hex, md5::hash_block(messages));
+            for (size_t j = 0; j < md5::lanes(); ++j, ++n)
+                if (auto [x3, x5] = check_x3_x5(hex[j]); x3 || x5)
+                    ih.emplace_back(n, x3, x5);
+        }
 
-        InterestingHash &a = ih[i];
+        const InterestingHash &a = ih[i];
         for (const InterestingHash &b : std::span(ih).subspan(i + 1)) {
             if (b.index > a.index + 1000)
                 break;
-            if (a.x3 == b.x5 && ++keys_found == 64)
-                return a.index;
+            if (a.x3 == b.x5) {
+                if (++keys_found == 64)
+                    return a.index;
+                break;
+            }
         }
     }
 }
 
-/// Transpose a 4x4 matrix of 32-bit integers in memory.
-static void transpose32_4x4(const void *HWY_RESTRICT srcv,
-                            const size_t src_row_stride,
-                            void *HWY_RESTRICT dstv,
-                            const size_t dst_row_stride)
+template <size_t N>
+static void md5_stretch(md5::InterleavedBlocksN<N> &interleaved)
 {
-    using D = hn::FixedTag<uint32_t, 4>;
-    using Wide = hn::RepartitionToWide<D>;
-    constexpr D d;
-    constexpr Wide w;
-
-    auto *HWY_RESTRICT src = static_cast<const uint32_t *>(srcv);
-    hn::Vec<D> I0 = hn::LoadU(d, src + 0 * src_row_stride);
-    hn::Vec<D> I1 = hn::LoadU(d, src + 1 * src_row_stride);
-    hn::Vec<D> I2 = hn::LoadU(d, src + 2 * src_row_stride);
-    hn::Vec<D> I3 = hn::LoadU(d, src + 3 * src_row_stride);
-
-    const hn::Vec<Wide> U0 = hn::ZipLower(w, I0, I1);
-    const hn::Vec<Wide> U1 = hn::ZipLower(w, I2, I3);
-    const hn::Vec<Wide> U2 = hn::ZipUpper(w, I0, I1);
-    const hn::Vec<Wide> U3 = hn::ZipUpper(w, I2, I3);
-    const hn::Vec<D> D0 = hn::BitCast(d, hn::InterleaveLower(w, U0, U1));
-    const hn::Vec<D> D1 = hn::BitCast(d, hn::InterleaveUpper(w, U0, U1));
-    const hn::Vec<D> D2 = hn::BitCast(d, hn::InterleaveLower(w, U2, U3));
-    const hn::Vec<D> D3 = hn::BitCast(d, hn::InterleaveUpper(w, U2, U3));
-
-    auto *HWY_RESTRICT dst = static_cast<uint32_t *>(dstv);
-    hn::StoreU(D0, d, dst + 0 * dst_row_stride);
-    hn::StoreU(D1, d, dst + 1 * dst_row_stride);
-    hn::StoreU(D2, d, dst + 2 * dst_row_stride);
-    hn::StoreU(D3, d, dst + 3 * dst_row_stride);
-}
-
-static std::array<std::array<char, 32>, md5::max_lanes>
-md5_hex_stretch1(md5::InterleavedBlocksN<1> &scratch,
-                 const std::array<std::array<char, 32>, md5::max_lanes> &hex)
-{
-    // `scratch` is used as pre-zeroed scratch space to fill with the next
-    // round of MD5 input. We assume that the length of each message never
-    // changes to avoid having to re-zero it every time.
-    const size_t lanes = md5::lanes();
-
-    // Transform the 32-byte output hex strings back into interleaved 4-byte
-    // blocks of ASCII characters ready to be fed directly into MD5 again.
-    auto *src = reinterpret_cast<const uint32_t *>(&hex[0][0]);
-    auto *dst = reinterpret_cast<uint32_t *>(scratch.data);
-    for (size_t i = 0; i < hn::Blocks(md5::D()); ++i, src += 32, dst += 4) {
-        // We could actually transpose 4 entire ASCII digests of 32 bytes at a
-        // time with 256-bit vectors rather than splitting them into two parts.
-        // That doesn't seem to be appreciably faster though, so just do it
-        // with 128-bit vectors for compatibility.
-        transpose32_4x4(src + 0, 8, dst + 0 * lanes, lanes);
-        transpose32_4x4(src + 4, 8, dst + 4 * lanes, lanes);
-    }
-
-    // Insert 0x80 byte and length of of each message (256 bits).
-    hn::Store(hn::Set(md5::D(), 0x80), md5::D(), scratch.data[0][8]);
-    hn::Store(hn::Set(md5::D(), 0x100), md5::D(), scratch.data[0][14]);
-
-    return to_hex(md5::hash_block(scratch));
+    auto sink = [&interleaved] [[gnu::always_inline, gnu::flatten]] (auto... hashes) {
+        size_t i = 0;
+        ((write_interleaved_hex4(hashes, &interleaved.data[i++][0][0])), ...);
+    };
+    md5::hash_block(interleaved, md5::initial_state(), sink);
 }
 
 static int solve2(std::string_view prefix)
 {
+    constexpr size_t N =
+        sizeof(md5::InterleavedBlocks::data) / sizeof(md5::InterleavedBlocks::data[0]);
+    constexpr size_t batch_size = N * md5::max_lanes;
+
     ThreadPool &pool = ThreadPool::get();
+    std::mutex mutex;
+    std::atomic<uint32_t> next_index = 0;
+    std::atomic<bool> done = false;
     std::vector<InterestingHash> hashes;
-    std::mutex hashes_mutex;
-    const size_t stride = pool.num_threads() * md5::lanes();
+    std::vector<uint8_t> batch_done;
+    uint32_t complete = 0;
+    uint32_t scanned = 0;
+    size_t keys_found = 0;
+    int answer = 0;
 
-    pool.for_each_thread([&](size_t thread_id) {
-        md5::State md5(prefix);
-        small_vector<InterestingHash, 128> local_hashes;
-        HWY_ALIGN_MAX md5::InterleavedBlocksN<1> messages{};
+    auto commit = [&](uint32_t batch, std::span<const InterestingHash> ih) {
+        std::scoped_lock lock(mutex);
+        const size_t old_size = hashes.size();
+        hashes.insert(hashes.end(), ih.begin(), ih.end());
+        std::ranges::inplace_merge(hashes, hashes.begin() + old_size, {}, λa(a.index));
 
-        // TODO: Hard-coded limit :(
-        for (uint32_t n = md5::lanes() * thread_id; n < 30'000; n += stride) {
-            auto hex = to_hex(md5.run(n));
-            for (int i = 0; i < 2016; ++i)
-                hex = md5_hex_stretch1(messages, hex);
+        if (batch_done.size() <= batch)
+            batch_done.resize(batch + 1);
+        batch_done[batch] = true;
+        while (complete < batch_done.size() && batch_done[complete])
+            ++complete;
 
-            for (size_t i = 0; i < md5::lanes(); ++i)
-                if (char x3 = check_x3(hex[i]), x5 = check_x5(hex[i]); x3 || x5)
-                    local_hashes.emplace_back(n + i, x3, x5);
+        const uint32_t frontier = complete * batch_size;
+        if (frontier <= scanned + 1000)
+            return false;
+
+        size_t i =
+            std::ranges::lower_bound(hashes, scanned, {}, λa(a.index)) - hashes.begin();
+        for (; i < hashes.size() && hashes[i].index + 1000 < frontier; ++i) {
+            const InterestingHash &a = hashes[i];
+            scanned = a.index + 1;
+            for (const InterestingHash &b : std::span(hashes).subspan(i + 1)) {
+                if (b.index > a.index + 1000)
+                    break;
+                if (a.x3 == b.x5) {
+                    if (++keys_found == 64) {
+                        answer = a.index;
+                        done.store(true, std::memory_order_release);
+                        return true;
+                    }
+                    break;
+                }
+            }
         }
+        return false;
+    };
 
-        std::unique_lock lock(hashes_mutex);
-        hashes.insert(hashes.end(), local_hashes.begin(), local_hashes.end());
+    pool.for_each_thread([&](size_t) {
+        auto messages = md5::SequentialBlocks::splat(prefix);
+        HWY_ALIGN_MAX md5::InterleavedBlocksN<N> interleaved{};
+
+        auto sift_hashes = [&](uint32_t first) {
+            inplace_vector<InterestingHash, batch_size> buffer;
+
+            // Set up, interleave and run the first iteration separately. This
+            // allows for inserting the 0x80 byte, the bit length, and zeroing
+            // the rest of the blocks _once_ before running the remaining 2016
+            // iterations.
+            write_suffixes(messages, prefix, first);
+            interleaved = interleave(messages);
+            md5_stretch(interleaved);
+
+            for (size_t i = 0; i < N; ++i) {
+                using md5::d;
+                hn::Store(hn::Set(d, 0x80), d, interleaved.data[i][8]);
+                hn::Store(hn::Zero(d), d, interleaved.data[i][9]);
+                hn::Store(hn::Zero(d), d, interleaved.data[i][10]);
+                hn::Store(hn::Zero(d), d, interleaved.data[i][11]);
+                hn::Store(hn::Zero(d), d, interleaved.data[i][12]);
+                hn::Store(hn::Zero(d), d, interleaved.data[i][13]);
+                hn::Store(hn::Set(d, 0x100), d, interleaved.data[i][14]);
+                hn::Store(hn::Zero(d), d, interleaved.data[i][15]);
+            }
+
+            for (int i = 1; i < 2017; ++i) {
+                if (done.load(std::memory_order_relaxed))
+                    return buffer;
+                md5_stretch(interleaved);
+            }
+
+            for (size_t i = 0; i < N; ++i)
+                for (size_t j = 0; j < md5::lanes(); ++j) {
+                    char hex[32];
+                    for (size_t w = 0; w < 8; ++w)
+                        memcpy(&hex[4 * w], &interleaved.data[i][w][j], 4);
+                    if (auto [x3, x5] = check_x3_x5(hex); x3 || x5)
+                        buffer.emplace_back(first + i * md5::max_lanes + j, x3, x5);
+                }
+
+            return buffer;
+        };
+
+        while (true) {
+            uint32_t first = next_index.fetch_add(batch_size, std::memory_order_relaxed);
+            auto ih = sift_hashes(first);
+            if (done.load(std::memory_order_acquire) || commit(first / batch_size, ih))
+                break;
+        }
     });
 
-    std::unique_lock lock(hashes_mutex);
-    std::ranges::sort(hashes, {}, λa(a.index));
-
-    size_t keys_found = 0;
-    for (size_t i = 0; i < hashes.size(); ++i) {
-        const InterestingHash &a = hashes[i];
-        for (const InterestingHash &b : std::span(hashes).subspan(i + 1)) {
-            if (b.index > a.index + 1000)
-                break;
-            if (a.x3 == b.x5 && ++keys_found == 64)
-                return a.index;
-        }
-    }
-
-    ASSERT_MSG(false, "No solution found!?");
+    return answer;
 }
 
 void run(std::string_view buf, aoc::Answer &answer)

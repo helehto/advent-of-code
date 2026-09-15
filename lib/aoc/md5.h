@@ -479,34 +479,6 @@ inline uint32_t leading_zero_mask(const hn::Vec<D> &hashes)
     return hn::BitsFromMask(d, hn::Eq(mask & hashes, hn::Zero(d)));
 }
 
-struct State {
-    SequentialBlocksN<1> messages{};
-    std::string_view prefix;
-
-    State(std::string_view pfx)
-        : messages(SequentialBlocksN<1>::splat(pfx))
-        , prefix(pfx)
-    {
-    }
-
-    /// Compute MD5 hashes with [block, block+1, ..., block+lanes-1] appended
-    /// to each block. The internal buffers are not cleared between calls, so
-    /// the block number must never decrease between calls to this method.
-    Vec4T run(const int block)
-    {
-        uint32_t lengths[max_lanes];
-
-        for (size_t i = 0; i < lanes(); i++) {
-            char *p = messages.data[i];
-            char *q = to_chars(p + prefix.size(), block + i);
-            lengths[i] = q - p;
-        }
-
-        prepare_final_blocks(messages, lengths);
-        return hash_block(messages);
-    }
-};
-
 namespace detail {
 
 /// 0000-9999 packed into a single string, plus extra entries wrapping around
