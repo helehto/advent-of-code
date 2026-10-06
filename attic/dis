@@ -18,7 +18,7 @@ if [ -z "$exe" ]; then
 	fi
 fi
 
-syms="$(nm -U "$exe" | awk '$2 ~ /[tT]/ {print $3}')"
+syms="$(nm -U "$exe" | awk '$2 ~ /[tTwW]/ {print $3}')"
 selected=$(
 	paste - <<<"$syms" <(c++filt -n <<<"$syms") |
 	fzf -d '\t' --accept-nth=1 --with-nth 2..
