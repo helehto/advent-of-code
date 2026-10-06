@@ -4,6 +4,7 @@
 #include <aoc/small_vector.h>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -63,15 +64,20 @@ constexpr void find_numbers_impl(std::string_view s, auto &&sink)
 
         const char *first = p;
 
-        T value{};
+        using U = std::make_unsigned_t<T>;
+        U magnitude{};
         do {
-            mul_overflow = __builtin_mul_overflow(value, 10, &value);
-            DEBUG_ASSERT_MSG(!mul_overflow, "Overflow: {} * {}", value, 10);
-            add_overflow = __builtin_add_overflow(value, *p - '0', &value);
-            DEBUG_ASSERT_MSG(!add_overflow, "Overflow: {} + {}", value, *p - '0');
+            const U c = static_cast<unsigned char>(*p);
+            mul_overflow = __builtin_mul_overflow(magnitude, 10, &magnitude);
+            DEBUG_ASSERT_MSG(!mul_overflow, "Overflow: {} * {}", magnitude, 10);
+            add_overflow = __builtin_add_overflow(magnitude, c - '0', &magnitude);
+            DEBUG_ASSERT_MSG(!add_overflow, "Overflow: {} + {}", magnitude, c - '0');
             p++;
         } while (p != end && *p >= '0' && *p <= '9');
 
+        DEBUG_ASSERT_MSG(magnitude <= std::numeric_limits<T>::max(), "Overflow: {} > {}",
+                         magnitude, std::numeric_limits<T>::max());
+        auto value = static_cast<T>(magnitude);
         if constexpr (std::is_signed_v<T>) {
             if (first != s.data() && first[-1] == '-') {
                 [[maybe_unused]] int neg_overflow;
