@@ -88,6 +88,10 @@
 #define DV_FORMAT_6(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_5(__VA_ARGS__)
 #define DV_FORMAT_7(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_6(__VA_ARGS__)
 #define DV_FORMAT_8(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_7(__VA_ARGS__)
+#define DV_FORMAT_9(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_8(__VA_ARGS__)
+#define DV_FORMAT_10(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_9(__VA_ARGS__)
+#define DV_FORMAT_11(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_10(__VA_ARGS__)
+#define DV_FORMAT_12(x, ...) DV_FORMAT_1(x) ", " DV_FORMAT_11(__VA_ARGS__)
 #define DV_FORMAT(...) GLUE(DV_FORMAT_, ARG_COUNT(__VA_ARGS__))(__VA_ARGS__)
 
 /// The DV() macro dumps the expressions and the values of the expressions
