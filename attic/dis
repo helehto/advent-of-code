@@ -21,7 +21,7 @@ fi
 syms="$(nm -U "$exe" | awk '$2 ~ /[tTwW]/ {print $3}')"
 selected=$(
 	paste - <<<"$syms" <(c++filt -n <<<"$syms") |
-	fzf -d '\t' --accept-nth=1 --with-nth 2..
+	fzf -d '\t' --history="$(dirname "$exe")/attic-dis-history" --accept-nth=1 --with-nth 2..
 )
 [ -n "$selected" ] || fatal "error: no symbol selected"
 objdump --disassemble="$selected" -S "$exe" | c++filt -n | "$VISUAL" -
