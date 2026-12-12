@@ -41,7 +41,7 @@ struct uint256 {
             hn::Store(zero, d, &this->limbs[2]);
     }
 
-    operator bool() const
+    explicit operator bool() const
     {
         if constexpr (hn::MaxLanes(d) < 4) {
             return !hn::AllBits0(d, hn::Load(d, &limbs[0])) ||

@@ -40,7 +40,7 @@ static bool step_r(std::span<uint256> r, std::span<const uint256> d, const size_
         moved |= can_move;
     }
 
-    return moved;
+    return !!moved;
 }
 
 static bool
@@ -62,7 +62,7 @@ step_d(std::span<const uint256> r, std::span<uint256> d, std::span<uint256> pend
         execute_move(i, i + 1);
     execute_move(d.size() - 1, 0);
 
-    return moved;
+    return !!moved;
 }
 
 void run(std::string_view buf, aoc::Answer &answer)

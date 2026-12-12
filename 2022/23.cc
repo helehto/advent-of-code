@@ -179,7 +179,7 @@ static bool execute_moves(std::span<uint256> rows,
     min_y = new_min_y;
     max_y = new_max_y;
 
-    return moved;
+    return !!moved;
 }
 
 static bool step(std::span<uint256> rows,
