@@ -3,16 +3,52 @@
 #include <aoc/macros.h>
 #include <aoc/small_vector.h>
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 
-// Moved to a separate TU due to the heavy <hwy/highway.h> dependency.
 std::vector<std::string_view> split_lines(std::string_view s);
 std::vector<std::string_view> &
 split(std::string_view s, std::vector<std::string_view> &out, char c);
+
+// Moved to a separate TU due to the heavy <hwy/highway.h> dependency.
+size_t split_char_mask(std::string_view s, char c, uint64_t &mask) noexcept;
+
+size_t split(std::string_view s,
+             char c,
+             auto &&sink) noexcept(noexcept(sink(std::declval<std::string_view &&>())))
+{
+    if (s.empty())
+        return 0;
+
+    const char *const end = s.data() + s.size();
+    const char *p = s.data();
+    const char *field_start = p;
+    size_t count = 0;
+
+    while (p != end) {
+        uint64_t mask;
+        const size_t chunk_size = split_char_mask({p, end}, c, mask);
+        for (; mask != 0; mask &= mask - 1) {
+            const size_t offset = std::countr_zero(mask);
+            sink(std::string_view(field_start, p + offset - field_start));
+            count++;
+            field_start = p + offset + 1;
+        }
+        p += chunk_size;
+    }
+
+    if (field_start != end) {
+        sink(std::string_view(field_start, static_cast<size_t>(end - field_start)));
+        count++;
+    }
+
+    return count;
+}
 
 template <typename Predicate>
 constexpr std::vector<std::string_view> &

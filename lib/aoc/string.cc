@@ -11,42 +11,32 @@
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-static size_t split(std::string_view s, std::string_view *out, char c) noexcept
+size_t split_char_mask(std::string_view s, char c, uint64_t &mask) noexcept
 {
     using D = hn::ScalableTag<uint8_t>;
     constexpr D d;
+    static_assert(hn::MaxLanes(d) <= 64);
 
     const hn::Vec<D> vsep = hn::Set(d, static_cast<uint8_t>(c));
-    size_t count = 0;
+    const size_t lanes = hn::Lanes(d);
 
-    const char *p = s.data();
-    const char *q = p + s.size();
-    const char *curr_field_start = p;
-
-    auto handle_chunk = [&](hn::Vec<D> vchars) {
-        uint64_t mask = hn::BitsFromMask(d, hn::Eq(vchars, vsep));
-        for (; mask != 0; mask &= mask - 1) {
-            int offset = std::countr_zero(mask);
-            *out++ = std::string_view(curr_field_start, p + offset - curr_field_start);
-            count++;
-            curr_field_start = p + offset + 1;
-        }
-    };
-
-    for (; static_cast<size_t>(q - p) >= hn::Lanes(d); p += hn::Lanes(d))
-        handle_chunk(hn::LoadU(d, reinterpret_cast<const uint8_t *>(p)));
-    if (p != q) {
-        std::array<uint8_t, hn::MaxLanes(d)> buffer{};
-        memcpy(buffer.data(), p, q - p);
-        handle_chunk(hn::LoadU(d, buffer.data()));
+    if (s.size() >= lanes) [[likely]] {
+        mask = hn::BitsFromMask(
+            d, hn::Eq(hn::LoadU(d, reinterpret_cast<const uint8_t *>(s.data())), vsep));
+        return lanes;
     }
 
-    if (curr_field_start != q) {
-        *out++ = std::string_view(curr_field_start, q - curr_field_start);
-        count++;
-    }
+    const size_t n = s.size();
+    std::array<uint8_t, hn::MaxLanes(d)> buffer{};
+    memcpy(buffer.data(), s.data(), n);
+    mask = hn::BitsFromMask(d, hn::Eq(hn::LoadU(d, buffer.data()), vsep));
+    mask &= (uint64_t{1} << n) - 1;
+    return n;
+}
 
-    return count;
+static size_t split(std::string_view s, std::string_view *out, char c) noexcept
+{
+    return split(s, c, [&out](std::string_view v) { *out++ = v; });
 }
 
 std::vector<std::string_view> &
