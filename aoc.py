@@ -17,7 +17,7 @@ import subprocess as sp
 import sys
 import tempfile
 import typing as T
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,7 +133,7 @@ def diff_solutions(solutions_by_commit: dict[str, dict[tuple[int, int], str]]) -
     return True
 
 
-def two_binaries(
+def run_binaries(
     db: sqlite3.Connection,
     aoc_args: T.Sequence[str],
     binaries: T.Collection[AocBinary],
@@ -146,12 +146,13 @@ def two_binaries(
         json_outputs[binary.commit] = json.loads(data)
 
     # Make sure all solutions are the same.
-    solutions_by_commit = {
-        commit_hash: {(y, d): sol for y, d, _, sol in d}
-        for commit_hash, d in json_outputs.items()
-    }
-    if not diff_solutions(solutions_by_commit):
-        sys.exit(1)
+    if len(json_outputs) > 1:
+        solutions_by_commit = {
+            commit_hash: {(y, d): sol for y, d, _, sol in d}
+            for commit_hash, d in json_outputs.items()
+        }
+        if not diff_solutions(solutions_by_commit):
+            sys.exit(1)
 
     with db:
         cur = db.execute("INSERT INTO runs DEFAULT VALUES")
@@ -204,12 +205,12 @@ def two_binaries(
     return run_id
 
 
-def print_timing_diff(db: sqlite3.Connection, run_id: int) -> None:
+def print_timings(db: sqlite3.Connection, run_id: int) -> None:
     commits = db.execute(
         "SELECT commit_hash FROM commit_runs WHERE run_id = ?", (run_id,),
     ).fetchall()
     commits = [c for (c,) in commits]
-    assert len(commits) == 2
+    assert len(commits) in (1, 2)
 
     df = pl.read_database(
         """
@@ -226,31 +227,45 @@ def print_timing_diff(db: sqlite3.Connection, run_id: int) -> None:
     """,
         db,
         execute_options={"parameters": {"run_id": run_id}},
+    ).with_columns(
+        (pl.col("min_ns") / 1e3).alias("min_us"),
+        (pl.col("p50_ns") / 1e3).alias("p50_us"),
+        (pl.col("mean_ns") / 1e3).alias("mean_us"),
     )
 
     dfs = df.partition_by("commit_hash", include_key=False, as_dict=True)
-    df0 = dfs[(commits[0],)]
-    df1 = dfs[(commits[1],)]
-    df0 = df0.sort(["year", "day"])
-    df1 = df1.sort(["year", "day"])
+    df0 = dfs[(commits[0],)].sort(["year", "day"])
 
-    delta = df0.select(pl.col(["year", "day"])).with_columns(
-        [
-            df0["min_ns"].alias("min0_ns"),
-            df1["min_ns"].alias("min1_ns"),
-            (df1["min_ns"] - df0["min_ns"]).alias("delta_min_ns"),
-            ((df1["min_ns"] - df0["min_ns"]) / df0["min_ns"]).alias("delta_min_rel"),
-            df0["mean_ns"].alias("mean0_ns"),
-            df1["mean_ns"].alias("mean1_ns"),
-            (df1["mean_ns"] - df0["mean_ns"]).alias("delta_mean_ns"),
-            ((df1["mean_ns"] - df0["mean_ns"]) / df0["mean_ns"]).alias(
-                "delta_mean_rel",
-            ),
-        ],
-    )
+    if len(commits) == 1:
+        headers = ("Year", "Day", "min t (μs)", "avg t (μs)")
+        rows = [
+            (year, day, min_us, mean_us)
+            for year, day, min_us, mean_us in df0.select(
+                ("year", "day", "min_us", "mean_us"),
+            ).iter_rows()
+        ]
+        if len(rows) > 1:
+            r = ("", "", df0["min_us"].sum(), df0["mean_us"].sum())
+            rows.append(SEPARATING_LINE)
+            rows.append(r)
+        print(tabulate(rows, headers=headers))
+        return
+
+    df1 = dfs[(commits[1],)].sort(["year", "day"])
+
+    cols = [
+        df0["min_us"].alias("min0_us"),
+        df1["min_us"].alias("min1_us"),
+        (df1["min_us"] - df0["min_us"]).alias("delta_min_us"),
+        ((df1["min_us"] - df0["min_us"]) / df0["min_us"]).alias("delta_min_rel"),
+        df0["mean_us"].alias("mean0_us"),
+        df1["mean_us"].alias("mean1_us"),
+        (df1["mean_us"] - df0["mean_us"]).alias("delta_mean_us"),
+        ((df1["mean_us"] - df0["mean_us"]) / df0["mean_us"]).alias("delta_mean_rel"),
+    ]
+    delta = df0.select(pl.col(["year", "day"])).with_columns(cols)
 
     headers = (
-        "",
         "Year",
         "Day",
         "min t₀",
@@ -267,101 +282,83 @@ def print_timing_diff(db: sqlite3.Connection, run_id: int) -> None:
     for (
         year,
         day,
-        min0_ns,
-        min1_ns,
-        delta_min_ns,
+        min0_us,
+        min1_us,
+        delta_min_us,
         delta_min_rel,
-        mean0_ns,
-        mean1_ns,
-        delta_mean_ns,
+        mean0_us,
+        mean1_us,
+        delta_mean_us,
         delta_mean_rel,
     ) in delta.iter_rows():
         min_significant = abs(delta_min_rel) >= 0.1
         mean_significant = abs(delta_mean_rel) >= 0.1
 
-        rows.append(
-            (
-                "",
-                year,
-                day,
-                min0_ns / 1e3,
-                min1_ns / 1e3,
-                colorize(delta_min_ns / 1e3, ".2f", min_significant),
-                colorize(delta_min_rel, "+.1%", min_significant),
-                mean0_ns / 1e3,
-                mean1_ns / 1e3,
-                colorize(delta_mean_ns / 1e3, ".2f", mean_significant),
-                colorize(delta_mean_rel, "+.1%", mean_significant),
-            ),
+        r = (
+            year,
+            day,
+            min0_us,
+            min1_us,
+            colorize(delta_min_us, ".2f", min_significant),
+            colorize(delta_min_rel, "+.1%", min_significant),
+            mean0_us,
+            mean1_us,
+            colorize(delta_mean_us, ".2f", mean_significant),
+            colorize(delta_mean_rel, "+.1%", mean_significant),
         )
+        rows.append(r)
 
     if len(rows) > 1:
         rows.append(SEPARATING_LINE)
-        delta_sum = delta["min1_ns"].sum() - delta["min0_ns"].sum()
-        rows.append(
-            (
-                "Σ",
-                "",
-                "",
-                delta["min0_ns"].sum() / 1e3,
-                delta["min1_ns"].sum() / 1e3,
-                colorize(
-                    delta_sum / 1e3,
-                    ".2f",
-                    abs(delta_sum / delta["min0_ns"].sum()) >= 0.1,
-                ),
-                colorize(
-                    delta_sum / delta["min0_ns"].sum(),
-                    "+.1%",
-                    abs(delta_sum / delta["min0_ns"].sum()) >= 0.1,
-                ),
-                delta["mean0_ns"].sum() / 1e3,
-                delta["mean1_ns"].sum() / 1e3,
-                colorize(
-                    (delta["mean1_ns"].sum() - delta["mean0_ns"].sum()) / 1e3,
-                    ".2f",
-                    abs(
-                        (delta["mean1_ns"].sum() - delta["mean0_ns"].sum())
-                        / delta["mean0_ns"].sum(),
-                    )
-                    >= 0.1,
-                ),
-                colorize(
-                    (delta["mean1_ns"].sum() - delta["mean0_ns"].sum())
-                    / delta["mean0_ns"].sum(),
-                    "+.1%",
-                    abs(
-                        (delta["mean1_ns"].sum() - delta["mean0_ns"].sum())
-                        / delta["mean0_ns"].sum(),
-                    )
-                    >= 0.1,
-                ),
-            ),
+        delta_sum = delta["min1_us"].sum() - delta["min0_us"].sum()
+        delta_sum_significant = abs(delta_sum / delta["min0_us"].sum()) >= 0.1
+        mean_sum = delta["mean1_us"].sum() - delta["mean0_us"].sum()
+        mean_sum_significant = abs(mean_sum / delta["mean0_us"].sum()) >= 0.1
+        r = (
+            "",
+            "",
+            delta["min0_us"].sum(),
+            delta["min1_us"].sum(),
+            colorize(delta_sum, ".2f", delta_sum_significant),
+            colorize(delta_sum / delta["min0_us"].sum(), "+.1%", delta_sum_significant),
+            delta["mean0_us"].sum(),
+            delta["mean1_us"].sum(),
+            colorize(mean_sum, ".2f", mean_sum_significant),
+            colorize(mean_sum / delta["mean0_us"].sum(), "+.1%", mean_sum_significant),
         )
+        rows.append(r)
 
     print(tabulate(rows, headers=headers))
 
-def jj_resolve_revset(revset: str) -> str:
-    return (
-        sp.check_output(
-            ("jj", "log", "--no-graph", "-r", f"exactly({revset}, 1)", "-T", "self.commit_id() ++ '\n'"),
-            encoding="utf-8",
-        )
-        .strip()
+
+def jj_resolve_revs(revset: str) -> list[str]:
+    cmd = (
+        "jj", "log",
+        "--no-graph",
+        "--revision", revset,
+        "--limit", "3",
+        "--template", "self.commit_id() ++ '\n'",
     )
+    output = sp.check_output(cmd, encoding="utf-8")
+    commits = output.strip().splitlines()
+    if len(commits) == 3:
+        sys.exit(f"error: Revset {revset!r} contains more than two commits")
+    if len(commits) == 0:
+        sys.exit(f"error: Revset {revset!r} contains no commits")
+    return list(reversed(commits))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("-b", "--base-change", metavar="CHANGE-ID")
+    parser.add_argument("-r", "--revset", metavar="REVSET")
     parser.add_argument("--diff", action="store_true")
     parser.add_argument("aoc_args", nargs="*")
     args = parser.parse_args()
 
-    head_commit_hash = jj_resolve_revset("heads(::@ ~ empty())")
-
-    base_change = args.base_change or f"{head_commit_hash}-"
-    base_commit_hash = jj_resolve_revset(base_change)
+    revset = args.revset
+    if revset is None:
+        revset = "heads(::@ ~ empty()) | heads(::@ ~ empty())-" if args.diff else "@"
+    commit_hashes = jj_resolve_revs(revset)
 
     conn = sqlite3.connect("../scratch/aoc.db", autocommit=False)
 
@@ -396,12 +393,13 @@ def main() -> None:
         """,
         )
 
-    with (
-        binary_for_commit(base_commit_hash) as old_binary,
-        binary_for_commit(head_commit_hash) as new_binary,
-    ):
-        run_id = two_binaries(conn, tuple(args.aoc_args), [old_binary, new_binary])
-        print_timing_diff(conn, run_id)
+    with ExitStack() as stack:
+        binaries = [
+            stack.enter_context(binary_for_commit(commit_hash))
+            for commit_hash in commit_hashes
+        ]
+        run_id = run_binaries(conn, tuple(args.aoc_args), binaries)
+        print_timings(conn, run_id)
 
 
 if __name__ == "__main__":
