@@ -310,7 +310,7 @@ public:
         std::construct_at(dst, static_cast<Args &&>(args)...);
 
         ++n_;
-        return const_cast<iterator>(pos);
+        return dst;
     }
 
     constexpr iterator erase(const_iterator pos) { return erase(pos, pos + 1); }
